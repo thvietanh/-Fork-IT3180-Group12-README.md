@@ -3,9 +3,11 @@
 use App\Exceptions\OrderCancellationException;
 use App\Models\BookCover;
 use App\Models\Order;
+use App\Models\OrderStatusLog;
 use App\Models\StockMovement;
 use App\Models\User;
 use App\Services\OrderService;
+use App\Services\OrderStatusService;
 
 /**
  * Tạo sẵn một đơn "Chờ xác nhận": 2 cuốn A (kho 10) + 1 cuốn B (kho 5).
@@ -125,4 +127,60 @@ test('đơn đã hủy có tổng biến động kho bằng 0 và tồn kho về
     expect($a->refresh()->stock)->toBe(10)
         ->and($b->refresh()->stock)->toBe(5)
         ->and($a->book->refresh()->stock)->toBe(10);
+});
+
+test('khách hủy đơn chuyển khoản QR đã xác nhận thanh toán: đơn chuyển Đã hủy, thanh toán chuyển Đã hoàn tiền và hoàn tồn kho', function () {
+    ['user' => $user, 'address' => $address, 'covers' => [$a, $b]] = customerWithCart([
+        [100000, 10, 2],
+        [50000, 5, 1],
+    ]);
+
+    $order = app(OrderService::class)->placeOrder($user, $address->id, Order::PAYMENT_BANK_QR, null, 'token-qr-paid-'.$user->id);
+    $admin = User::factory()->admin()->create();
+
+    app(OrderStatusService::class)->confirmBankTransfer($order, $admin->id);
+    $order->refresh();
+
+    expect($order->status)->toBe(Order::STATUS_PENDING)
+        ->and($order->payment_status)->toBe(Order::PAYMENT_STATUS_PAID)
+        ->and($order->paid_at)->not->toBeNull();
+
+    app(OrderService::class)->cancelByCustomer($user, $order);
+
+    $order->refresh();
+
+    expect($order->status)->toBe(Order::STATUS_CANCELLED)
+        ->and($order->payment_status)->toBe(Order::PAYMENT_STATUS_REFUNDED)
+        ->and($order->paid_at)->not->toBeNull()
+        ->and($a->refresh()->stock)->toBe(10)
+        ->and($b->refresh()->stock)->toBe(5);
+
+    $this->assertDatabaseHas(OrderStatusLog::class, [
+        'order_id' => $order->id,
+        'from_status' => Order::STATUS_PENDING,
+        'to_status' => Order::STATUS_CANCELLED,
+        'changed_by' => $user->id,
+        'note' => 'Cancelled by customer',
+    ]);
+});
+
+test('khách hủy đơn chuyển khoản QR chưa thanh toán: giữ nguyên trạng thái Chưa thanh toán', function () {
+    ['user' => $user, 'address' => $address, 'covers' => [$a]] = customerWithCart([
+        [100000, 10, 1],
+    ]);
+
+    $order = app(OrderService::class)->placeOrder($user, $address->id, Order::PAYMENT_BANK_QR, null, 'token-qr-unpaid-'.$user->id);
+
+    $this->actingAs($user)
+        ->from(route('orders.success', $order))
+        ->patch(route('orders.cancel', $order))
+        ->assertRedirect(route('orders.success', $order))
+        ->assertSessionHas('status');
+
+    $order->refresh();
+
+    expect($order->status)->toBe(Order::STATUS_CANCELLED)
+        ->and($order->payment_status)->toBe(Order::PAYMENT_STATUS_UNPAID)
+        ->and($order->paid_at)->toBeNull()
+        ->and($a->refresh()->stock)->toBe(10);
 });

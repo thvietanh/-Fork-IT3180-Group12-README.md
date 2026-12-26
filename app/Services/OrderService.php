@@ -125,7 +125,14 @@ class OrderService
 
             $previousStatus = $lockedOrder->status;
 
-            $lockedOrder->update(['status' => Order::STATUS_CANCELLED]);
+            $updates = ['status' => Order::STATUS_CANCELLED];
+
+            // SRS mục 3.2: đơn đã thanh toán khi bị hủy phải chuyển sang "Đã hoàn tiền"
+            if ($lockedOrder->payment_status === Order::PAYMENT_STATUS_PAID) {
+                $updates['payment_status'] = Order::PAYMENT_STATUS_REFUNDED;
+            }
+
+            $lockedOrder->update($updates);
 
             OrderStatusLog::query()->create([
                 'order_id' => $lockedOrder->id,
